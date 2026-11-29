@@ -10,6 +10,7 @@ import unicodedata
 from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
+from typing import Any, overload
 from uuid import UUID, uuid4
 
 import httpx
@@ -23,6 +24,7 @@ from hermes_constants import get_hermes_home
 
 from .crypto import API, ENVELOPE_LIMIT, compact, encoded, load_identity, open_envelope, public, routing, seal, unb64
 from . import realtime
+from .inbound_media import LABELS, TYPES, decrypt_and_cache, prepare_download
 from .polls import DecisionPolls
 
 log = logging.getLogger(__name__)
@@ -167,10 +169,17 @@ class HotTeaAdapter(DecisionPolls, BasePlatformAdapter):
             self.db.execute("INSERT INTO cursor VALUES (?, ?) ON CONFLICT(chat) DO UPDATE SET seq=excluded.seq",
                             (chat, str(seq)))
 
-    async def _request(self, method, path, **kwargs):
+    @overload
+    async def _request(self, method: str, path: str, *, download_size: None = None, **kwargs) -> Any: ...
+
+    @overload
+    async def _request(self, method: str, path: str, *, download_size: int, **kwargs) -> bytearray: ...
+
+    async def _request(self, method, path, *, download_size=None, **kwargs):
         # One request at a time; leave headroom beneath the shared 60/min and send 30/min limits.
         for attempt in range(3):
             try:
+                payload = None
                 async with self.wire:
                     if self.client is None:
                         raise APIError(503)
@@ -181,22 +190,49 @@ class HotTeaAdapter(DecisionPolls, BasePlatformAdapter):
                     self.next_request = now + 1.2
                     if sending:
                         self.next_send = now + 2.15
-                    response = await self.client.request(method, path, **kwargs)
+                    if download_size is None:
+                        response = await self.client.request(method, path, **kwargs)
+                    else:
+                        response, payload = await self._download(self.client, path, download_size)
                     if response.status_code == 429:
                         value = response.headers.get("Retry-After", "")
                         wait = int(value) if re.fullmatch(r"[0-9]{1,9}", value) else 2 ** (attempt + 1)
                         self.next_request = max(self.next_request, time.monotonic() + wait)
-                if response.status_code == 429 or response.status_code >= 500:
+                if response.status_code in (408, 429) or response.status_code >= 500:
                     if attempt < 2:
                         await asyncio.sleep(2 ** attempt)
                         continue
-                if response.status_code not in (200, 201):
+                if response.status_code not in ((200, 201) if download_size is None else (200,)):
                     raise APIError(response.status_code)
-                return response.json()
+                return response.json() if download_size is None else payload
             except httpx.TransportError:
                 if attempt == 2:
                     raise
                 await asyncio.sleep(2 ** attempt)
+
+    @staticmethod
+    async def _download(client, path, expected_size):
+        try:
+            async with asyncio.timeout(120), client.stream(
+                "GET", path, follow_redirects=False,
+                headers={"Accept": "application/octet-stream", "Accept-Encoding": "identity"},
+            ) as response:
+                if response.status_code != 200:
+                    return response, None
+                length = response.headers.get("Content-Length")
+                if (response.headers.get("Content-Encoding", "identity").lower() != "identity"
+                        or (length is not None and length != str(expected_size))):
+                    raise ValueError("Unexpected HotTea media response headers")
+                body = bytearray()
+                async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                    if len(body) + len(chunk) > expected_size:
+                        raise ValueError("HotTea media response exceeds descriptor size")
+                    body.extend(chunk)
+                if len(body) != expected_size:
+                    raise ValueError("HotTea media response does not match descriptor size")
+                return response, body
+        except TimeoutError as exc:
+            raise httpx.ReadTimeout("HotTea media download exceeded time limit") from exc
 
     def _pinned(self, member):
         ident = uid(member["id"])
@@ -385,7 +421,7 @@ class HotTeaAdapter(DecisionPolls, BasePlatformAdapter):
                     if await self._handle_receive_error(exc):
                         return
                     log.warning("HotTea fallback poll failed: HTTP %s", exc.status)
-                except (httpx.TransportError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
+                except (OSError, httpx.TransportError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
                     log.warning("HotTea fallback poll deferred: %s", type(exc).__name__)
                 await asyncio.sleep(max(0, min(self.interval, retry_at - time.monotonic())))
 
@@ -478,7 +514,7 @@ class HotTeaAdapter(DecisionPolls, BasePlatformAdapter):
             try:
                 await self._scan(*route)
             except APIError as exc:
-                if exc.status == 401 or exc.status == 429 or exc.status >= 500:
+                if exc.status in (401, 408, 429) or exc.status >= 500:
                     raise
                 log.warning("HotTea skipped inaccessible chat: HTTP %s", exc.status)
             except (ValueError, KeyError, TypeError, OverflowError) as exc:
@@ -518,24 +554,45 @@ class HotTeaAdapter(DecisionPolls, BasePlatformAdapter):
         if pending and (await self._detail(chat))[1:3] != (kind, peer_id):
             return
         for seq, message_id, timestamp, message in pending:
-            if (message.get("deleted") is True or message.get("sender_id") != peer_id
-                    or message.get("conversation_id") != chat or message.get("type") != "text"):
+            media_kind = message.get("type")
+            if (message.get("deleted") is True or message.get("hidden") is True
+                    or message.get("sender_id") != peer_id or message.get("conversation_id") != chat
+                    or not isinstance(media_kind, str) or (media_kind != "text" and media_kind not in TYPES)):
                 self._advance(chat, seq)
                 continue
+            media_url = media_mime = media_name = None
             try:
-                data = open_envelope(self.identity, pin[2], routing(peer_id, self.self_id, chat, message_id),
-                                     message["envelope"])
+                expected = routing(peer_id, self.self_id, chat, message_id, kind=media_kind)
+                data = open_envelope(self.identity, pin[2], expected, message["envelope"])
                 text = data["text"]
-                if not isinstance(text, str) or not text.strip():
+                if not isinstance(text, str) or (media_kind == "text" and not text.strip()):
                     self._advance(chat, seq)
                     continue
-            except (InvalidTag, KeyError, ValueError, TypeError):
-                log.warning("HotTea discarded unauthenticated or malformed text")
+                if media_kind != "text":
+                    descriptor = message["media"]
+                    if isinstance(descriptor, dict) and descriptor.get("view_once") is True:
+                        self._advance(chat, seq)
+                        continue
+                    media_id = uid(descriptor["id"])
+                    size, key, iv, aad = prepare_download(descriptor, media_kind, self.identity, pin[2], expected)
+                    blob = await self._request("GET", f"/media/{media_id}", download_size=size)
+                    media_url, media_mime, media_name = await asyncio.to_thread(
+                        decrypt_and_cache, media_kind, blob, key, iv, aad)
+                    del blob
+            except APIError as exc:
+                if exc.status in (401, 408, 429) or exc.status >= 500:
+                    raise
+                log.info("HotTea skipped unavailable media: HTTP %s", exc.status)
+                self._advance(chat, seq)
+                continue
+            except (InvalidTag, KeyError, ValueError, TypeError, RecursionError):
+                log.warning("HotTea discarded unauthenticated or malformed message or media")
                 self._advance(chat, seq)
                 continue
             destination = chat
+            opening = text if text.strip() or not media_url else LABELS[media_kind]
             if kind == "direct":
-                destination = await self._create_request_group(chat, message_id, peer_id, pin, text)
+                destination = await self._create_request_group(chat, message_id, peer_id, pin, opening)
             # Checkpoint before dispatch: avoid replaying tool calls after a process crash.
             self._advance(chat, seq)
             if kind == "direct":
@@ -543,9 +600,12 @@ class HotTeaAdapter(DecisionPolls, BasePlatformAdapter):
             source = self.build_source(chat_id=destination, chat_name=f"HotTea · {pin[0]}", chat_type="group",
                                        user_id=peer_id, user_name=pin[0], message_id=message_id,
                                        role_authorized=True)
-            await self.handle_message(MessageEvent(text=text, message_type=MessageType.TEXT, source=source,
-                                                   message_id=message_id, timestamp=timestamp))
-            if kind == "direct":
+            await self.handle_message(MessageEvent(
+                text=text, message_type=TYPES[media_kind][0] if media_url else MessageType.TEXT, source=source,
+                message_id=message_id, timestamp=timestamp, media_urls=[media_url] if media_url else [],
+                media_types=[media_mime] if media_mime else [], media_filenames=[media_name] if media_name else [],
+            ))
+            if kind == "direct" and text.strip():
                 task = asyncio.create_task(self._upgrade_group_title(destination, peer_id, text), name="hottea-title")
                 self.title_tasks.add(task)
                 task.add_done_callback(self.title_tasks.discard)

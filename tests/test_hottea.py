@@ -377,15 +377,15 @@ def test_chunking_conserves_content():
     assert max(map(len, _chunks(body))) <= 5000
 
 
-def test_accepts_long_grapheme_text_envelope_but_not_oversized_caption():
+@pytest.mark.parametrize('kind', ['text', 'photo', 'video', 'voice'])
+def test_accepts_long_grapheme_text_and_caption_but_not_oversized_envelope(kind):
     sender, recipient = stable_key(21), stable_key(22)
     ids = [str(uuid4()) for _ in range(4)]
     body = {'text': '👩🏽‍💻' * 5000}
-    meta = crypto.routing(*ids)
+    meta = crypto.routing(*ids, kind=kind)
     env = crypto.seal(sender, recipient.public_key(), meta, body)
     assert len(crypto.compact(env)) > 65536
     assert crypto.open_envelope(recipient, sender.public_key(), meta, env) == body
-    meta = crypto.routing(*ids, kind='photo')
-    env = crypto.seal(sender, recipient.public_key(), meta, body)
+    env = crypto.seal(sender, recipient.public_key(), meta, {'text': body['text'] * 5})
     with pytest.raises(ValueError):
         crypto.open_envelope(recipient, sender.public_key(), meta, env)

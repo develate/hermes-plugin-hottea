@@ -17,7 +17,7 @@ INFO = b"HotTea HPKE v1"
 KEM_ID = b"KEM\x00\x10"
 SUITE_ID = b"HPKE\x00\x10\x00\x01\x00\x02"
 FIELDS = ("sender", "recipient", "conversation", "type", "ref")
-ENVELOPE_LIMIT = dict.fromkeys(("text", "draft", "group_info"), 384 * 1024)
+ENVELOPE_LIMIT = dict.fromkeys(("text", "draft", "group_info", "photo", "video", "voice"), 384 * 1024)
 
 
 def compact(obj):
@@ -127,8 +127,12 @@ def seal_bytes(sender, recipient, meta, body):
 
 
 def open_envelope(recipient, sender, meta, env):
+    return json.loads(open_envelope_bytes(recipient, sender, meta, env))
+
+
+def open_envelope_bytes(recipient, sender, meta, env):
     if (not isinstance(env, dict) or set(env) != {"v", "suite", "enc", "ct", "meta"}
             or type(env["v"]) is not int or env["v"] != 1 or env["suite"] != SUITE
             or env["meta"] != meta or len(compact(env)) > ENVELOPE_LIMIT.get(meta["type"], 16 * 1024)):
         raise ValueError("Invalid HotTea envelope metadata")
-    return json.loads(_open(recipient, sender, unb64(env["enc"], 65), unb64(env["ct"]), _aad(meta), INFO))
+    return _open(recipient, sender, unb64(env["enc"], 65), unb64(env["ct"]), _aad(meta), INFO)

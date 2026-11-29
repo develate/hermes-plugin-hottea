@@ -1,7 +1,7 @@
 name: hottea
 label: HotTea
 kind: platform
-version: 0.2.0
+version: 0.3.0
 description: End-to-end encrypted HotTea DM-to-group threads and live drafts.
 python_dependencies:
   - httpx

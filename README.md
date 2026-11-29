@@ -8,11 +8,19 @@ Hermes messaging platform plugin using the HotTea public v1 API. Each new text i
 
 This is a self-hosted messaging adapter, not a hosted bot. The initial snapshot targets Hermes Agent v0.23.5 (source revision `a428f5344f77`). Title generation, clarifications, and approval presentation still use internal Hermes interfaces; validate and test the plugin when upgrading Hermes.
 
+## Install
+
+```sh
+hermes plugins install develate/hermes-plugin-hottea --no-enable
+```
+
+The plugin runs inside your Hermes gateway. Use an isolated Hermes profile if you want to keep HotTea conversations, credentials, and tool permissions separate.
+
 ## Set up
 
 1. In HotTea, sign into a dedicated Hermes account. Under **Settings → API keys**, create a key and download its matching API file. Keep the key and file private; together they can recover the account's identity key.[1] Store the key as `HOTTEA_API_KEY` in the active profile's `.env` using your local secret-entry workflow. Put the encrypted API file in a private directory with file mode `0600`. Do not paste either into a chat.
 2. Independently verify each approved contact's exact `username`, current account UUID, and unpadded base64url P-256 `public_key` before adding a pin. The public API returns these fields in conversation metadata.[1] Compare against a trusted source for that contact before trusting the server's advertised key. The plugin uses explicit operator-provisioned pins, does not discover trusted peers from the downloaded file, and rejects nickname changes, replacements, and key rotations until updated. Do not add contacts that should not be able to operate Hermes with the target profile's permissions.
-3. After installing the directory as `$HERMES_HOME/plugins/hottea`, enable it and set the platform settings below. Replace the example nick, UUID, key, and path. To approve multiple contacts, provide one map containing all of them. Restart the intended gateway once setup is complete.
+3. Enable the plugin and configure the platform settings below. Replace the example nick, UUID, key, and path. To approve multiple contacts, provide one map containing all of them. Restart the intended gateway once setup is complete.
 
 ```sh
 hermes plugins enable hottea

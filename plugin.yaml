@@ -3,6 +3,11 @@ label: HotTea
 kind: platform
 version: 0.2.0
 description: End-to-end encrypted HotTea DM-to-group threads and live drafts.
+python_dependencies:
+  - httpx
+  - cryptography
+  - websockets>=14
+  - Pillow
 requires_env:
   - name: HOTTEA_API_KEY
     description: API key for the dedicated Hermes HotTea account

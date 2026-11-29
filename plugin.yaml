@@ -1,0 +1,10 @@
+name: hottea
+label: HotTea
+kind: platform
+version: 0.2.0
+description: End-to-end encrypted HotTea DM-to-group threads and live drafts.
+requires_env:
+  - name: HOTTEA_API_KEY
+    description: API key for the dedicated Hermes HotTea account
+    prompt: HotTea API key
+    password: true

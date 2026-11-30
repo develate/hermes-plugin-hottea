@@ -13,6 +13,8 @@ log = logging.getLogger(__name__)
 OTHER = 'Other — type my answer'
 POLL_INTERVAL = 8
 MAX_ACTIVE_POLLS = 4  # Leave headroom in HotTea's shared HTTP budget.
+APPROVAL_LABELS = {'once': 'Approve once', 'session': 'Approve (Session)',
+                   'always': 'Approve (Always)', 'deny': 'Deny'}
 
 
 def ballot(poll, count, multiple):
@@ -29,7 +31,7 @@ def ballot(poll, count, multiple):
 
 
 class DecisionPolls:
-    async def _create_decision_poll(self, chat, question, choices, *, multiple=False):
+    async def _create_decision_poll(self, chat, question, choices, *, multiple=False, approval=False):
         _, kind, peer, pin = await self._detail(chat, outgoing=True)
         if kind != 'group' or not 2 <= len(choices) <= 10 or not question.strip() or any(not item.strip() for item in choices):
             raise ValueError('Expected an authorized private group and valid poll choices')
@@ -40,12 +42,27 @@ class DecisionPolls:
                      for recipient, key in ((self.self_id, self.identity.public_key()), (peer, pin[2]))}
         if any(len(compact(item)) > 16 * 1024 for item in envelopes.values()):
             raise ValueError('Decision exceeds the HotTea poll size limit')
-        payload = compact({'id': poll_id, 'multiple': multiple, 'option_count': len(choices), 'envelopes': envelopes})
-        await self._request('POST', f'/conversations/{chat}/polls', content=payload,
-                            headers={'Content-Type': 'application/json'})
-        saved = (await self._request('GET', path))['data']
-        if not self._valid_decision_poll(saved, chat, poll_id, len(choices), multiple) or saved.get('envelope') != envelopes[self.self_id]:
-            raise ValueError('HotTea poll could not be verified')
+        data = {'id': poll_id, 'multiple': multiple, 'option_count': len(choices), 'envelopes': envelopes}
+        if approval:
+            data['approval_voter_id'] = peer
+        endpoint = f'/conversations/{chat}/polls' + ('/approval' if approval else '')
+        try:
+            await self._request('POST', endpoint, content=compact(data),
+                                headers={'Content-Type': 'application/json'})
+        except (asyncio.CancelledError, httpx.TransportError):
+            # A lost POST response can leave a visible poll without a watcher.
+            if approval:
+                await self._delete_decision_poll(path)
+            raise
+        try:
+            saved = (await self._request('GET', path))['data']
+            if not self._valid_decision_poll(saved, chat, poll_id, len(choices), multiple) or saved.get('envelope') != envelopes[self.self_id]:
+                raise ValueError('HotTea poll could not be verified')
+            if approval:
+                self._approval_index(saved, peer, len(choices))
+        except (asyncio.CancelledError, self._api_error_type, httpx.TransportError, ValueError, KeyError, TypeError):
+            await self._delete_decision_poll(path)
+            raise
         return path, poll_id, peer
 
     def _valid_decision_poll(self, poll, chat, poll_id, count, multiple):
@@ -54,34 +71,78 @@ class DecisionPolls:
                 and poll.get('option_count') == count)
 
     async def _send_exec_approval_prompt(self, prompt):
-        # Keep the normal, sender-authenticated gateway command as the only approval channel.
-        # A poll exposes totals, not a verifiable voter identity. Never promote an aggregate
-        # vote to an exec decision or fabricate a user's /approve event.
-        approve = any(choice == 'once' for _, choice, _ in prompt.actions)
-        instructions = ("To confirm, send /approve or /deny in this group. A vote does not execute a command."
-                        if approve else "Send /deny to decline. A vote does not execute a command.")
+        offered = {choice for _, choice, _ in prompt.actions}
+        choices = tuple(choice for choice in APPROVAL_LABELS if choice in offered)
+        approve = 'once' in choices
+        if approve and prompt.request_id:
+            instructions = (f"Approval {prompt.request_id[:12]}: Vote in the matching poll if it appears, "
+                            "or send /approve or /deny in this group.")
+        else:
+            instructions = "Send /approve or /deny in this group." if approve else "Send /deny to decline."
         text = await self.send(prompt.chat_id, f'{prompt.text}\n\n{instructions}', metadata=prompt.metadata)
         if text.success and approve and prompt.request_id and len(self.decision_tasks) < MAX_ACTIVE_POLLS:
             key = 'approval:' + prompt.request_id
             if key not in self.decision_tasks:
-                self._start_decision_task(key, self._show_approval_poll(prompt))
+                self._start_decision_task(key, self._show_approval_poll(prompt, choices))
         return text
 
-    async def _show_approval_poll(self, prompt):
+    async def _show_approval_poll(self, prompt, choices):
         try:
-            question = 'Run this command?\n' + prompt.command if len(prompt.command) <= 300 else 'Run the command shown above?'
-            path, _, _ = await self._create_decision_poll(prompt.chat_id, question,
-                                                          ['Approve once (/approve)', 'Deny (/deny)'])
-            await self._retire_approval_poll(prompt, path)
+            # The full command was delivered before this poll. Indexes are bound to the options offered here.
+            question = (f'Run the command in approval {prompt.request_id[:12]}? '
+                        'Your vote is final and visible to Hermes.')
+            if len(prompt.command) <= 250:
+                question += '\n' + prompt.command
+            path, poll_id, peer = await self._create_decision_poll(
+                prompt.chat_id, question, [APPROVAL_LABELS[choice] for choice in choices], approval=True)
+            await self._watch_approval_poll(prompt, path, poll_id, peer, choices)
         except (self._api_error_type, httpx.TransportError, ValueError, KeyError, TypeError):
             log.debug('HotTea approval poll unavailable; text instructions delivered')
 
-    async def _retire_approval_poll(self, prompt, path):
-        from tools.approval import list_gateway_approvals
+    @staticmethod
+    def _approval_index(poll, peer, count):
+        receipt = poll.get('approval_receipt')
+        if not isinstance(receipt, dict) or receipt.get('voter_id') != peer:
+            raise ValueError('HotTea did not return a receipt for the pinned voter')
+        indices = receipt.get('option_indices')
+        if indices == []:
+            return None
+        if (not isinstance(indices, list) or len(indices) != 1
+                or type(indices[0]) is not int or not 0 <= indices[0] < count):
+            raise ValueError('Invalid HotTea approval ballot')
+        return indices[0]
+
+    async def _watch_approval_poll(self, prompt, path, poll_id, peer, choices):
+        from tools.approval import list_gateway_approvals, resolve_gateway_approval_card
+
+        def pending():
+            return any(row.get('request_id') == prompt.request_id
+                       for row in list_gateway_approvals(prompt.session_key))
 
         try:
-            while any(row.get('request_id') == prompt.request_id for row in list_gateway_approvals(prompt.session_key)):
+            while pending():
                 await asyncio.sleep(POLL_INTERVAL)
+                if not pending():
+                    return
+                try:
+                    poll = (await self._request('GET', path))['data']
+                    if not self._valid_decision_poll(poll, prompt.chat_id, poll_id, len(choices), False):
+                        return
+                    index = self._approval_index(poll, peer, len(choices))
+                    if index is None:
+                        continue
+                    _, kind, actual, _ = await self._detail(prompt.chat_id)
+                    if kind != 'group' or actual != peer or not pending():
+                        return
+                    resolve_gateway_approval_card(prompt.session_key, choices[index], prompt.request_id,
+                                                  actor_id=peer, extra=self.config.extra)
+                    return
+                except httpx.TransportError:
+                    continue
+                except self._api_error_type as exc:
+                    if exc.status == 429 or 500 <= exc.status < 600:
+                        continue
+                    raise
         finally:
             await self._delete_decision_poll(path)
 
